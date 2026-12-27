@@ -3,6 +3,8 @@
 
 //! Subscription to the engines' KV-event publishers.
 
+pub mod consumer;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +19,7 @@ use zeromq::prelude::{Socket, SocketRecv};
 use zeromq::{SocketOptions, SubSocket};
 
 use crate::error::{Error, IntoSocket as _, Result, bail_unexpected_kv_event_message};
+use crate::kv_events::consumer::{KvEventConsumer, KvEventConsumerConfig, KvEventReader};
 use crate::protocol::handshake::KvEventsConfig;
 use crate::protocol::kv_events::KvEventBatch;
 use crate::transport::{ConnectedEngine, NamedSocketExt as _};
@@ -43,10 +46,12 @@ pub(crate) struct KvEventRelays {
     /// By data-parallel rank: the private address its engine publishes on for
     /// this frontend, and its relay, started by its first subscriber.
     ranks: BTreeMap<u32, (Option<PublisherAddress>, OnceCell<KvEventRelay>)>,
+    /// Configuration the per-rank consumer boundaries use.
+    consumer_config: KvEventConsumerConfig,
 }
 
 impl KvEventRelays {
-    pub(crate) fn new(engines: &[ConnectedEngine]) -> Self {
+    pub(crate) fn new(engines: &[ConnectedEngine], consumer_config: KvEventConsumerConfig) -> Self {
         let ranks = engines
             .iter()
             .map(|engine| {
@@ -55,7 +60,10 @@ impl KvEventRelays {
                 (ready.data_parallel_rank, (publisher, OnceCell::new()))
             })
             .collect();
-        Self { ranks }
+        Self {
+            ranks,
+            consumer_config,
+        }
     }
 
     /// The batches the engine of `rank` publishes from now on. The relay and
@@ -74,8 +82,11 @@ impl KvEventRelays {
         // A failed connect is retried by the next subscriber.
         let relay = relay
             .get_or_try_init(|| async {
-                AbortOnDropHandle::new(runtime.spawn(KvEventRelay::connect(publisher.clone())))
-                    .await?
+                AbortOnDropHandle::new(runtime.spawn(KvEventRelay::connect(
+                    publisher.clone(),
+                    self.consumer_config.clone(),
+                )))
+                .await?
             })
             .await?;
         Ok(relay.live.subscribe())
@@ -115,10 +126,10 @@ struct KvEventRelay {
 }
 
 impl KvEventRelay {
-    async fn connect(publisher: PublisherAddress) -> Result<Self> {
+    async fn connect(publisher: PublisherAddress, config: KvEventConsumerConfig) -> Result<Self> {
         let subscriber = KvEventSubscriber::connect(&publisher.endpoint, &publisher.topic).await?;
         let (live, _) = broadcast::channel(LIVE_CAPACITY);
-        let task = tokio::spawn(follow(subscriber, live.clone()));
+        let task = tokio::spawn(follow(subscriber, live.clone(), config));
         Ok(Self {
             live,
             task: AbortOnDropHandle::new(task),
@@ -129,33 +140,10 @@ impl KvEventRelay {
 async fn follow(
     mut subscriber: KvEventSubscriber,
     live: broadcast::Sender<Arc<SequencedKvEventBatch>>,
+    config: KvEventConsumerConfig,
 ) {
-    loop {
-        let (sequence_number, payload) = match subscriber.next().await {
-            Ok(published) => published,
-            Err(error) => {
-                warn!(error = %error.as_report(), "failed to read KV events from the engine");
-                tokio::time::sleep(RETRY_DELAY).await;
-                continue;
-            }
-        };
-        if live.receiver_count() == 0 {
-            continue;
-        }
-        let batch = match KvEventBatch::decode(&payload) {
-            Ok(batch) => batch,
-            // A batch that cannot be decoded leaves a gap in the sequence numbers.
-            Err(error) => {
-                warn!(sequence_number, error = %error.as_report(), "dropping undecodable KV event batch");
-                continue;
-            }
-        };
-        // No receiver is not an error: subscribers come and go.
-        let _ = live.send(Arc::new(SequencedKvEventBatch {
-            sequence_number,
-            batch,
-        }));
-    }
+    let consumer = KvEventConsumer::new(subscriber, config);
+    consumer.consume(live).await;
 }
 
 /// Subscriber to the PUB socket of one engine's `ZmqEventPublisher`.
@@ -177,7 +165,7 @@ impl KvEventSubscriber {
 
     /// The next batch the PUB socket delivers, with its sequence number. The
     /// socket drops batches its subscriber does not read in time.
-    async fn next(&mut self) -> Result<(u64, Bytes)> {
+    async fn read_batch(&mut self) -> Result<(u64, Bytes)> {
         // `(topic, sequence number, payload)`.
         let mut frames = self.events.recv().await?.into_vec();
         let sequence_number = match frames.get(1).map(|frame| frame.as_ref()) {
@@ -190,5 +178,11 @@ impl KvEventSubscriber {
             ),
         };
         Ok((sequence_number, frames.swap_remove(2)))
+    }
+}
+
+impl KvEventReader for KvEventSubscriber {
+    async fn next(&mut self) -> Result<(u64, Bytes), Error> {
+        self.read_batch().await
     }
 }

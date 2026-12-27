@@ -18,7 +18,7 @@ use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};
 use crate::coordinator::CoordinatorHandle;
 use crate::error::{Error, Result, bail_invalid_client_config};
-use crate::kv_events::{KvEventRelays, SequencedKvEventBatch};
+use crate::kv_events::{KvEventConsumerConfig, KvEventRelays, SequencedKvEventBatch};
 use crate::metrics::{EngineLoadReport, EngineSleepState};
 use crate::prompt_block_hasher::PromptBlockHasher;
 use crate::protocol::dtype::ModelDtype;
@@ -444,7 +444,7 @@ impl EngineCoreClient {
     ) -> Result<Self> {
         validate_lora_capabilities(&connected.engines)?;
         let prompt_block_hasher = prompt_block_hasher(&connected.engines);
-        let kv_event_relays = KvEventRelays::new(&connected.engines);
+        let kv_event_relays = KvEventRelays::new(&connected.engines, KvEventConsumerConfig::default());
         let (output_tx, output_rx) = mpsc::channel(64);
         let (abort_tx, abort_rx) = mpsc::unbounded_channel();
         let engines = connected.engines;
